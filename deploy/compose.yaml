@@ -1,0 +1,180 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:3.8.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: shipping_db
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-proot"]
+      interval: 10s
+      retries: 10
+
+  auth-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: auth_user
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env}
+      POSTGRES_DB: auth_db
+    volumes:
+      - auth_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth_user -d auth_db"]
+      interval: 10s
+      retries: 10
+
+  auth-service:
+    # 2.3 = Auth 2.2 + OAuth /oauth/token, a construire/pousser apres validation
+    image: hibabounaga/auth-service:2.4
+    environment:
+      ALLOWED_HOSTS: auth-service,localhost,127.0.0.1
+      DB_HOST: auth-db
+      DB_PORT: "5432"
+      DB_NAME: auth_db
+      DB_USER: auth_user
+      DB_PASSWORD: ${AUTH_DB_PASSWORD:?set AUTH_DB_PASSWORD in .env}
+      KAFKA_ENABLED: "true"
+      KAFKA_BOOTSTRAP: kafka:9092
+      OAUTH_INVENTORY_CLIENT_SECRET: ${OAUTH_INVENTORY_CLIENT_SECRET:?set in .env}
+      OAUTH_ACCOUNTING_CLIENT_SECRET: ${OAUTH_ACCOUNTING_CLIENT_SECRET:?set in .env}
+      OAUTH_PAYMENTS_CLIENT_SECRET: ${OAUTH_PAYMENTS_CLIENT_SECRET:?set in .env}
+    volumes:
+      - ./keys/private:/keys/private:ro
+      - ./keys/public:/keys/public:ro
+    depends_on:
+      auth-db:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+
+  catalog-service:
+    image: zohrajaraf/catalog-service:1.0
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8082
+      FRONTEND_ORIGIN: http://localhost:5173
+      DB_PATH: /app/data/catalog.db
+    volumes:
+      - catalog_data:/app/data
+
+  inventory-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: inventory
+      POSTGRES_DB: inventory
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - inventory_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "inventory"]
+      interval: 10s
+      retries: 10
+
+  inventory-service:
+    image: wijdanebassiry/inventory-service:3.0
+    environment:
+      DATABASE_URL: postgresql+psycopg2://inventory:inventory@inventory-db:5432/inventory
+      KAFKA_BOOTSTRAP: kafka:9092
+      JWT_PUBLIC_KEY_FILE: /etc/auth/public.pem
+      INVENTORY_OAUTH_SIGNING_SECRET: ${INVENTORY_OAUTH_SIGNING_SECRET:-}
+      OAUTH_INVENTORY_SECRET: ${OAUTH_INVENTORY_SECRET:-}
+    volumes:
+      - ../k8s/payments-service/public-auth.pem:/etc/auth/public.pem:ro
+    depends_on:
+      inventory-db:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+
+  orders-service:
+    image: noraidouaouzal/orders-service:2.1
+    environment:
+      PORT: 8084
+      AUTH_URL: http://auth-service:8081
+      CATALOG_URL: http://catalog-service:8082
+      INVENTORY_URL: http://inventory-service:8083
+      INVENTORY_TRANSPORT: grpc
+      INVENTORY_GRPC_URL: inventory-service:50051
+      SHIPPING_URL: http://shipping-service:8086
+    volumes:
+      - orders_data:/app/msoa_sqlite_databases/orders
+    depends_on:
+      - auth-service
+      - catalog-service
+      - inventory-service
+
+  payments-service:
+    image: grandisoukaina/payments-service:1.0
+    environment:
+      ORDERS_URL: http://orders-service:8084
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      KAFKA_BOOTSTRAP: kafka:9092
+    volumes:
+      - payments_data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+
+  shipping-service:
+    image: hajbentyuiop/shipping-service:1.0
+    environment:
+      DB_URL: jdbc:mysql://mysql:3306/shipping_db
+      DB_USERNAME: root
+      DB_PASSWORD: root
+      ORDERS_URL: http://orders-service:8084
+      AUTH_URL: http://auth-service:8081
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_PORT: 5672
+      SPRING_RABBITMQ_USERNAME: guest
+      SPRING_RABBITMQ_PASSWORD: guest
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  api-gateway:
+    image: wijdanebassiry/api-gateway:1.0
+    ports:
+      - "8080:8080"
+
+volumes:
+  rabbitmq_data:
+  kafka_data:
+  mysql_data:
+  auth_data:
+  auth_pg_data:
+  catalog_data:
+  inventory_pg_data:
+  orders_data:
+  payments_data:

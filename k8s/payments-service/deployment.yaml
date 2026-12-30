@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-service
+  namespace: default
+  labels:
+    app: payments-service
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: payments-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: payments-service
+    spec:
+      containers:
+        - name: payments
+          image: grandisoukaina/payments-service:3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8085
+          env:
+            - name: ORDERS_URL
+              value: http://orders-service:8084
+            - name: RABBITMQ_URL
+              value: amqp://guest:guest@rabbitmq:5672/
+            - name: KAFKA_BOOTSTRAP
+              value: kafka:9092
+            # Lab 9 (Problème 2) : clé publique RS256 d'Auth montée depuis le ConfigMap
+            - name: AUTH_PUBLIC_KEY_PATH
+              value: /etc/auth/public.pem
+            - name: AUTH_ISSUER
+              value: msoa-auth
+            - name: AUTH_AUDIENCE
+              value: msoa-api
+          resources:
+            requests:
+              cpu: 200m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8085
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8085
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: payments-data
+              mountPath: /app/data
+            - name: auth-public-key
+              mountPath: /etc/auth
+              readOnly: true
+      volumes:
+        - name: payments-data
+          emptyDir: {}
+        - name: auth-public-key
+          configMap:
+            name: auth-public-key
